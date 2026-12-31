@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ЖУК-БОТ  v3.1
+ЖУК-БОТ  v3.2
 =============
 Полная совместимость со старыми базами данных (Users.csv, Sulki.csv, ex.csv,
 analytics.csv, bugs_list.json, mapping.json). При первом запуске бот сам
@@ -23,6 +23,13 @@ analytics.csv, bugs_list.json, mapping.json). При первом запуске
    что в канале есть промокод. Участие: /promo КОД в личке с ботом -> карточка
    жука приходит в группу, где игрок играл последним.
 7) /spin — 1 раз в 12 часов на группу, шанс 15% сбросить кулдаун всей группы.
+8) Редкости карточек: 4 вида (Нищий 40%, Обычный 30%, Мажор 20%, Блатной 10%).
+   Шансы следующей карточки зависят от редкости прошлой (таблица в RARITY_MODIFIERS).
+   Узнать свои шансы: /shans. Редкость показывается в сообщении с карточкой под
+   названием жука. Старые карточки из прежних баз считаются редкостью «Нищий».
+9) Профиль (/profile) показывает счётчики по каждой редкости и 10 последних карт.
+10) Если в группе не играли больше 4 дней, бот присылает случайную «оброненную»
+    карту с кнопкой «Забрать карту» (файл loot.csv, настройка LOOT_INACTIVITY_DAYS).
 
 УСТАНОВКА
 ---------
@@ -102,12 +109,30 @@ CHATS_FILE = os.path.join(DATA_DIR, "chats.csv")            # реестр гр�
 PROMOS_FILE = os.path.join(DATA_DIR, "promos.csv")          # розыгрыши /game
 CLAIMS_FILE = os.path.join(DATA_DIR, "promo_claims.csv")    # кто активировал промокод
 SPINS_FILE = os.path.join(DATA_DIR, "spins.csv")            # /spin по группам
+DROPS_FILE = os.path.join(DATA_DIR, "drops.csv")            # история выпадений (жук + редкость)
+LOOT_FILE = os.path.join(DATA_DIR, "loot.csv")              # карты, оброненные в неактивных группах
 
 REPORT_FILE = os.path.join(DATA_DIR, "full_analytics_report.txt")
 
 COOLDOWN_HOURS = 12                 # кулдаун /bugs
 SPIN_COOLDOWN_HOURS = 12            # /spin: 1 раз в 12 часов на группу
 SPIN_RESET_CHANCE = 0.15            # 15% шанс сбросить кулдаун всей группы
+
+# --- редкости жуков ---
+RARITIES = ("Нищий", "Обычный", "Мажор", "Блатной")
+RARITY_EMOJI = {"Нищий": "🥉", "Обычный": "🥈", "Мажор": "🥇", "Блатной": "💎"}
+RARITY_BASE = {"Нищий": 40, "Обычный": 30, "Мажор": 20, "Блатной": 10}
+# строка = редкость выпавшей карточки, столбец = редкость следующей карточки
+RARITY_MODIFIERS = {
+    "Нищий":   {"Нищий": -4, "Обычный": 3,  "Мажор": 0,  "Блатной": 1},
+    "Обычный": {"Нищий": 1,  "Обычный": -2, "Мажор": 2,  "Блатной": -1},
+    "Мажор":   {"Нищий": 0,  "Обычный": 0,  "Мажор": -1, "Блатной": 1},
+    "Блатной": {"Нищий": 3,  "Обычный": -1, "Мажор": -1, "Блатной": -1},
+}
+
+# --- оброненные карты в «мёртвых» группах ---
+LOOT_INACTIVITY_DAYS = int(os.environ.get("LOOT_INACTIVITY_DAYS", "4"))
+LOOT_CHECK_INTERVAL = int(os.environ.get("LOOT_CHECK_INTERVAL", "300"))  # сек
 
 PROMO_WORKER_INTERVAL = 5           # как часто проверяем запросы на рассылку (сек)
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "https://t.me/zuukbotchanel")
@@ -282,22 +307,115 @@ def collection_dict(raw) -> dict:
 
 
 # =====================================================================================
+#                                   РЕДКОСТИ
+# =====================================================================================
+
+def normalize_rarity(value) -> str:
+    s = str(value or "").strip()
+    for r in RARITIES:
+        if r.lower() == s.lower():
+            return r
+    return ""
+
+
+def parse_rarity_counts(raw) -> dict:
+    """Возвращает счётчики по всем 4 редкостям (отсутствующие = 0)."""
+    counts = {r: 0 for r in RARITIES}
+    if isinstance(raw, dict):
+        data = raw
+    else:
+        s = str(raw).strip() if raw is not None else ""
+        if not s or s.lower() in ("nan", "none", "null", "{}"):
+            return counts
+        try:
+            data = json.loads(s)
+        except Exception:
+            return counts
+    if not isinstance(data, dict):
+        return counts
+    for k, v in data.items():
+        r = normalize_rarity(k)
+        if not r:
+            continue
+        try:
+            counts[r] += int(v)
+        except Exception:
+            pass
+    return counts
+
+
+def rarity_chances(last_rarity=None) -> dict:
+    """Шансы следующей карточки. Модификаторы зависят от редкости прошлой."""
+    probs = {r: int(RARITY_BASE[r]) for r in RARITIES}
+    last = normalize_rarity(last_rarity)
+    if last:
+        mods = RARITY_MODIFIERS.get(last, {})
+        for r in RARITIES:
+            probs[r] = max(0, probs[r] + int(mods.get(r, 0)))
+    total = sum(probs.values())
+    if total and total != 100:
+        # страховка от ручных правок таблицы: приводим сумму к 100
+        scaled = {r: probs[r] * 100 / total for r in RARITIES}
+        probs = {r: round(scaled[r], 1) for r in RARITIES}
+    return probs
+
+
+def roll_rarity(last_rarity=None) -> str:
+    probs = rarity_chances(last_rarity)
+    x = random.uniform(0, 100)
+    acc = 0.0
+    for r in RARITIES:
+        acc += probs[r]
+        if x < acc:
+            return r
+    return RARITIES[-1]
+
+
+def rarity_boost_line(last_rarity) -> str:
+    """Строка-подсказка после выпадения карточки: что усилилось в следующем ходе."""
+    last = normalize_rarity(last_rarity)
+    if not last:
+        return ""
+    nxt = rarity_chances(last)
+    boosts = []
+    for r in RARITIES:
+        delta = nxt[r] - RARITY_BASE[r]
+        if delta > 0:
+            boosts.append(f"{RARITY_EMOJI[r]} {r} <b>+{delta:g}%</b>")
+    if not boosts:
+        return "🍀 Шансы на следующую карточку: /shans"
+    return ("📈 В следующем ходе повышен шанс на редкость: " + ", ".join(boosts) +
+            "\n🍀 Полные шансы на редкости: /shans")
+
+
+def rarity_line(rarity) -> str:
+    r = normalize_rarity(rarity)
+    if not r:
+        return "Редкость: —"
+    return f"Редкость: {RARITY_EMOJI[r]} <b>{esc(r)}</b>"
+
+
+# =====================================================================================
 #                                 СЛОЙ CSV
 # =====================================================================================
 
 USERS_COLUMNS = ["user_id", "username", "chat_id", "collection_json",
-                 "last_command_time", "reg_date"]
+                 "last_command_time", "reg_date", "rarity_json", "last_rarity"]
 SULKI_COLUMNS = ["ref_link", "chat_id", "user_id", "invited_user_id", "created_at"]
 EX_COLUMNS = ["timestamp", "user_id", "chat_id", "action", "bug_name"]
 ANALYTICS_COLUMNS = ["date", "bugs_clicked", "new_users"]
 
 CHATS_COLUMNS = ["chat_id", "title", "chat_type", "first_seen_at", "added_at",
-                 "added_by", "left_at", "member_count", "active", "last_seen_at", "source"]
+                 "added_by", "left_at", "member_count", "active", "last_seen_at", "source",
+                 "last_game_at"]
 PROMOS_COLUMNS = ["code", "amount", "winners_left", "created_at", "created_by",
                   "announce_at", "announced_at", "broadcasted_at", "channel_message_id",
                   "status", "claims_count", "attempts", "broadcast_status"]
 CLAIMS_COLUMNS = ["code", "user_id", "username", "chat_id", "bug_name", "claimed_at"]
 SPINS_COLUMNS = ["chat_id", "last_spin_at", "total_spins", "total_resets", "last_user_id"]
+DROPS_COLUMNS = ["timestamp", "user_id", "chat_id", "bug_name", "rarity", "source"]
+LOOT_COLUMNS = ["drop_id", "chat_id", "message_id", "bug_name", "rarity",
+                "dropped_at", "status", "claimed_by", "claimed_at"]
 
 
 def _read_csv(path: str, columns) -> pd.DataFrame:
@@ -376,7 +494,8 @@ def load_users() -> pd.DataFrame:
     df = _read_csv(USERS_FILE, USERS_COLUMNS)
     if df.empty:
         return pd.DataFrame(columns=USERS_COLUMNS)
-    df = _to_str(df, ["username", "collection_json", "last_command_time", "reg_date"])
+    df = _to_str(df, ["username", "collection_json", "last_command_time", "reg_date",
+                      "rarity_json", "last_rarity"])
     return _coerce_ids(df, ["user_id", "chat_id"])
 
 
@@ -417,7 +536,7 @@ def load_chats() -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=CHATS_COLUMNS)
     df = _to_str(df, ["title", "chat_type", "first_seen_at", "added_at",
-                      "added_by", "left_at", "last_seen_at", "source"])
+                      "added_by", "left_at", "last_seen_at", "source", "last_game_at"])
     return _coerce_ids(df, ["chat_id"])
 
 
@@ -472,6 +591,57 @@ def save_spins(df: pd.DataFrame):
     _write_csv(df, SPINS_FILE)
 
 
+def load_drops() -> pd.DataFrame:
+    """История выпадений карточек: кто, что, какой редкости и когда получил."""
+    df = _read_csv(DROPS_FILE, DROPS_COLUMNS)
+    if df.empty:
+        return pd.DataFrame(columns=DROPS_COLUMNS + ["_dt"])
+    df = _to_str(df, ["timestamp", "bug_name", "rarity", "source"])
+    df = _coerce_ids(df, ["user_id", "chat_id"])
+    df["_dt"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    return df
+
+
+def save_drops(df: pd.DataFrame):
+    df = _coerce_ids(df, ["user_id", "chat_id"])
+    _write_csv(df, DROPS_FILE)
+
+
+def append_drop(timestamp, user_id, chat_id, bug_name, rarity, source="bugs"):
+    """Быстро дописывает одну строку в drops.csv (без перечитывания файла)."""
+    row = [timestamp, "" if user_id is None else int(user_id),
+           "" if chat_id is None else int(chat_id),
+           str(bug_name), str(rarity), str(source)]
+    need_header = (not os.path.exists(DROPS_FILE)) or os.path.getsize(DROPS_FILE) == 0
+    if not need_header:
+        with open(DROPS_FILE, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                with open(DROPS_FILE, "ab") as f2:
+                    f2.write(b"\n")
+    with open(DROPS_FILE, "a", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        if need_header:
+            writer.writerow(DROPS_COLUMNS)
+        writer.writerow(row)
+
+
+def load_loot() -> pd.DataFrame:
+    df = _read_csv(LOOT_FILE, LOOT_COLUMNS)
+    if df.empty:
+        return pd.DataFrame(columns=LOOT_COLUMNS + ["_dt"])
+    df = _to_str(df, ["bug_name", "rarity", "dropped_at", "status",
+                      "claimed_by", "claimed_at"])
+    df = _coerce_ids(df, ["drop_id", "chat_id", "message_id"])
+    df["_dt"] = pd.to_datetime(df["dropped_at"], errors="coerce")
+    return df
+
+
+def save_loot(df: pd.DataFrame):
+    df = _coerce_ids(df, ["drop_id", "chat_id", "message_id"])
+    _write_csv(df, LOOT_FILE)
+
+
 # ------------------------------- инициализация ---------------------------------
 
 def init_csv_files():
@@ -483,6 +653,8 @@ def init_csv_files():
     _ensure_file(PROMOS_FILE, PROMOS_COLUMNS)
     _ensure_file(CLAIMS_FILE, CLAIMS_COLUMNS)
     _ensure_file(SPINS_FILE, SPINS_COLUMNS)
+    _ensure_file(DROPS_FILE, DROPS_COLUMNS)
+    _ensure_file(LOOT_FILE, LOOT_COLUMNS)
 
     # миграция Users.csv: добавляем недостающие колонки старым базам
     try:
@@ -496,8 +668,118 @@ def init_csv_files():
         # просто нормализуем типы (Int64 вместо 1234.0), данные не меняются
         save_users(users)
 
+    _migrate_user_rarities()
     _backfill_chats()
+    _migrate_chats_activity()
+    _backfill_drops()
     _migrate_promos()
+
+
+def _migrate_user_rarities():
+    """Совместимость со старыми базами: старые карточки считаем редкостью «Нищий».
+
+    Новые карточки (после обновления) получают редкость случайно по таблице шансов.
+    """
+    try:
+        users = load_users()
+        if users.empty:
+            return
+        changed = False
+        for i, row in users.iterrows():
+            raw = str(row.get("rarity_json", "")).strip()
+            collection = collection_dict(row.get("collection_json"))
+            total = collection_total(collection)
+            if raw in ("", "nan", "none", "null", "{}"):
+                counts = {r: 0 for r in RARITIES}
+                if total > 0:
+                    counts["Нищий"] = total
+                users.at[i, "rarity_json"] = json.dumps(counts, ensure_ascii=False)
+                changed = True
+                if total > 0 and not normalize_rarity(row.get("last_rarity")):
+                    # у старых карточек редкость не записывалась — считаем прошлой «Нищий»
+                    users.at[i, "last_rarity"] = "Нищий"
+                    changed = True
+            else:
+                parsed = parse_rarity_counts(raw)
+                normalized = {r: int(parsed.get(r, 0)) for r in RARITIES}
+                new_raw = json.dumps(normalized, ensure_ascii=False)
+                if new_raw != raw:
+                    users.at[i, "rarity_json"] = new_raw
+                    changed = True
+                if not normalize_rarity(row.get("last_rarity")) and total > 0:
+                    users.at[i, "last_rarity"] = "Нищий"
+                    changed = True
+        if changed:
+            save_users(users)
+            logger.info("Users.csv: добавлены счётчики редкостей")
+    except Exception as e:
+        logger.warning("Не удалось обновить редкости в Users.csv: %s", e)
+
+
+def _backfill_drops():
+    """Один раз строит drops.csv по старому журналу ex.csv (редкость — «Нищий»)."""
+    try:
+        if not os.path.exists(DROPS_FILE):
+            return
+        existing = load_drops()
+        if not existing.empty:
+            return
+        events = load_events()
+        if events.empty:
+            return
+        old = events[(events["action"] == "bugs_command") &
+                     events["_dt"].notna() &
+                     events["bug_name"].astype(str).str.strip().ne("")].copy()
+        if old.empty:
+            return
+        old = old.sort_values("_dt")
+        rows = []
+        for _, r in old.iterrows():
+            rows.append({
+                "timestamp": r["_dt"].isoformat(),
+                "user_id": _num(r.get("user_id"), None),
+                "chat_id": _num(r.get("chat_id"), None),
+                "bug_name": str(r["bug_name"]).strip(),
+                "rarity": "Нищий",
+                "source": "legacy",
+            })
+        save_drops(pd.DataFrame(rows, columns=DROPS_COLUMNS))
+        logger.info("drops.csv: восстановлена история (строк: %s)", len(rows))
+    except Exception as e:
+        logger.warning("Не удалось восстановить drops.csv: %s", e)
+
+
+def _migrate_chats_activity():
+    """Добавляет last_game_at старым группам (для редких «оброненных» карт)."""
+    try:
+        chats = load_chats()
+        if chats.empty:
+            return
+        try:
+            raw_cols = list(pd.read_csv(CHATS_FILE, nrows=0).columns)
+        except Exception:
+            raw_cols = []
+        changed = "last_game_at" not in raw_cols
+        events = load_events()
+        for i, row in chats.iterrows():
+            if str(row.get("last_game_at", "")).strip():
+                continue
+            cid = _num(row.get("chat_id"), None)
+            last = None
+            if cid is not None and not events.empty:
+                e = events[(events["chat_id"] == cid) &
+                           events["action"].isin(PLAY_ACTIONS) & events["_dt"].notna()]
+                if not e.empty:
+                    last = e["_dt"].max().to_pydatetime()
+            if last is None:
+                last = parse_dt(row.get("last_seen_at")) or parse_dt(row.get("first_seen_at"))
+            if last is not None:
+                chats.at[i, "last_game_at"] = last.isoformat()
+                changed = True
+        if changed:
+            save_chats(chats)
+    except Exception as e:
+        logger.warning("Не удалось обновить last_game_at в chats.csv: %s", e)
 
 
 def _migrate_promos():
@@ -737,24 +1019,38 @@ def log_event(user_id, chat_id, action, detail="", timestamp=None):
         writer.writerow(row)
 
 
-def add_bug_to_user(user_id, username, chat_id, bug_name):
-    """Выдаёт жука. Возвращает True, если игрок появился в базе впервые."""
+def grant_bug_to_user(user_id, username, chat_id, bug_name,
+                      rarity=None, source="bugs", timestamp=None):
+    """Выдаёт жука с редкостью.
+
+    Возвращает словарь: is_new, rarity, bug_name, user_id, chat_id.
+    Если редкость не передана — бросает кубик по шансам прошлой карточки игрока.
+    Все старые счётчики collection_json сохраняются как есть.
+    """
     user_id, chat_id = int(user_id), int(chat_id)
     users = load_users()
     mask = (users["user_id"] == user_id) & (users["chat_id"] == chat_id)
     user_row = users[mask]
-    now_iso = _now_iso()
+    now_dt = timestamp or _now()
+    now_iso = now_dt.isoformat()
+    now_date = now_dt.strftime("%Y-%m-%d")
     is_new = False
+    requested = normalize_rarity(rarity)
 
     if user_row.empty:
+        chosen = requested or roll_rarity(None)
         collection = {bug_name: 1}
+        counts = {r: 0 for r in RARITIES}
+        counts[chosen] = 1
         new_row = {
             "user_id": user_id,
             "username": username or "",
             "chat_id": chat_id,
             "collection_json": json.dumps(collection, ensure_ascii=False),
             "last_command_time": now_iso,
-            "reg_date": _now().strftime("%Y-%m-%d"),
+            "reg_date": now_date,
+            "rarity_json": json.dumps(counts, ensure_ascii=False),
+            "last_rarity": chosen,
         }
         users = pd.concat([users, pd.DataFrame([new_row])], ignore_index=True)
         is_new = True
@@ -762,14 +1058,36 @@ def add_bug_to_user(user_id, username, chat_id, bug_name):
     else:
         idx = user_row.index[0]
         collection = collection_dict(users.at[idx, "collection_json"])
+        old_total = collection_total(collection)
+        last_old = normalize_rarity(users.at[idx, "last_rarity"])
+        chosen = requested or roll_rarity(last_old)
+        raw_counts = str(users.at[idx, "rarity_json"]).strip()
+        if raw_counts in ("", "nan", "none", "null", "{}"):
+            counts = {r: 0 for r in RARITIES}
+            if old_total > 0:
+                counts["Нищий"] = old_total
+        else:
+            counts = parse_rarity_counts(raw_counts)
+        counts[chosen] = int(counts.get(chosen, 0)) + 1
         collection[bug_name] = int(collection.get(bug_name, 0)) + 1
         users.at[idx, "collection_json"] = json.dumps(collection, ensure_ascii=False)
+        users.at[idx, "rarity_json"] = json.dumps(counts, ensure_ascii=False)
+        users.at[idx, "last_rarity"] = chosen
         users.at[idx, "last_command_time"] = now_iso
         if username:
             users.at[idx, "username"] = username
 
     save_users(users)
-    return is_new
+    append_drop(now_iso, user_id, chat_id, bug_name, chosen, source)
+    touch_chat_activity(chat_id, timestamp=now_dt)
+    return {"is_new": is_new, "rarity": chosen, "bug_name": bug_name,
+            "user_id": user_id, "chat_id": chat_id}
+
+
+def add_bug_to_user(user_id, username, chat_id, bug_name, rarity=None, source="bugs"):
+    """Старая совместимая обёртка. Возвращает True, если игрок новый."""
+    return grant_bug_to_user(user_id, username, chat_id, bug_name,
+                             rarity=rarity, source=source)["is_new"]
 
 
 def reset_cooldown_in_chat(chat_id) -> int:
@@ -862,9 +1180,29 @@ def ensure_chat(chat, source="event", user_id=None):
             "active": 1,
             "last_seen_at": now.isoformat(),
             "source": source,
+            "last_game_at": "",
         }
         chats = pd.concat([chats, pd.DataFrame([new_row])], ignore_index=True)
         save_chats(chats)
+
+
+def touch_chat_activity(chat_id, timestamp=None):
+    """Отмечает игровую активность в группе (для проверки «4 дня тишины»)."""
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return
+    chats = load_chats()
+    if chats.empty:
+        return
+    idx = chats.index[chats["chat_id"] == cid]
+    if len(idx) == 0:
+        return
+    i = idx[0]
+    ts = (timestamp or _now()).isoformat()
+    chats.at[i, "last_game_at"] = ts
+    chats.at[i, "last_seen_at"] = ts
+    save_chats(chats)
 
 
 def mark_chat_left(chat_id):
@@ -905,7 +1243,7 @@ def last_played_chat(user_id):
     ev = load_events()
     if not ev.empty:
         mine = ev[(ev["user_id"] == user_id)
-                  & (ev["action"].isin(("bugs_command", "promo_claim")))
+                  & (ev["action"].isin(("bugs_command", "promo_claim", "loot_claim")))
                   & ev["chat_id"].notna()]
         mine = mine.dropna(subset=["_dt"])
         if not mine.empty:
@@ -932,8 +1270,8 @@ def last_played_chat(user_id):
 #                             АНАЛИТИЧЕСКИЙ ДВИЖОК
 # =====================================================================================
 
-ACTIVITY_ACTIONS = ("start", "bugs_command", "spin", "promo_claim")
-PLAY_ACTIONS = ("bugs_command", "spin", "promo_claim")
+ACTIVITY_ACTIONS = ("start", "bugs_command", "spin", "promo_claim", "loot_claim")
+PLAY_ACTIONS = ("bugs_command", "spin", "promo_claim", "loot_claim")
 
 ACTION_LABELS = {
     "start": "Запуск /start",
@@ -941,6 +1279,7 @@ ACTION_LABELS = {
     "ref_success": "Успешный реферал",
     "spin": "Прокрутка /spin",
     "promo_claim": "Активация промокода",
+    "loot_claim": "Забрал оброненную карту",
     "game_created": "Создан розыгрыш /game",
     "group_added": "Бот добавлен в группу",
     "group_left": "Бот удалён из группы",
@@ -1401,17 +1740,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                                  f"https://t.me/{bot_username}?start={referrer_id}")
                     if is_new_ref:
                         bug_list = get_bug_list()
+                        cards = []
+                        last_card_rarity = None
                         if bug_list:
                             for _ in range(3):
-                                add_bug_to_user(referrer_id, ref_username, target_chat_id,
-                                                random.choice(bug_list))
+                                b = random.choice(bug_list)
+                                gi = grant_bug_to_user(referrer_id, ref_username,
+                                                       target_chat_id, b, source="ref")
+                                last_card_rarity = gi["rarity"]
+                                cards.append(f"• {esc(b)} — {RARITY_EMOJI[gi['rarity']]} "
+                                             f"<b>{esc(gi['rarity'])}</b>")
                         reset_cooldown_in_chat(target_chat_id)
                         log_event(referrer_id, target_chat_id, "ref_success", "3 bugs")
+                        cards_text = ("\n" + "\n".join(cards)) if cards else ""
+                        boost_text = rarity_boost_line(last_card_rarity) if last_card_rarity else ""
+                        boost_text = ("\n\n" + boost_text) if boost_text else ""
                         msg = (
                             f"🎁 <b>Реферальная программа!</b>\n\n"
                             f"Пользователь {user.mention_html()} перешёл по ссылке.\n"
                             f"Пригласивший <a href='tg://user?id={referrer_id}'>{esc(ref_username)}</a> "
-                            f"получает <b>3 бонусных жука</b>!\n"
+                            f"получает <b>3 бонусных жука</b>!{cards_text}{boost_text}\n"
                             f"⚡ У <b>всей группы</b> сброшен кулдаун!"
                         )
                         try:
@@ -1489,12 +1837,16 @@ async def bugs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if last_bug and last_bug == random_bug:
                     random_bug = random.choice([b for b in bug_list if b != last_bug])
 
-    add_bug_to_user(user_id, user.username or user.first_name, chat_id, random_bug)
+    info = grant_bug_to_user(user_id, user.username or user.first_name, chat_id,
+                             random_bug, source="bugs")
+    rarity = info["rarity"]
     log_event(user_id, chat_id, "bugs_command", random_bug)
     update_daily_analytics("bugs")
 
     image_path = get_bug_image_path(random_bug)
-    caption = (f"🎉 {user.mention_html()}, ты поймал <b>{esc(random_bug)}</b>!\n\n"
+    caption = (f"🎉 {user.mention_html()}, ты поймал <b>{esc(random_bug)}</b>!\n"
+               f"{rarity_line(rarity)}\n\n"
+               f"{rarity_boost_line(rarity)}\n\n"
                f"Он добавлен в твою коллекцию. Следующая попытка через {COOLDOWN_HOURS} ч.")
     if image_path and os.path.exists(image_path):
         try:
@@ -1558,6 +1910,46 @@ async def ref_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                     reply_markup=InlineKeyboardMarkup(keyboard))
 
 
+def recent_drops(user_id, chat_id, limit=10):
+    """Последние выпадения карточек игрока в конкретной группе."""
+    drops = load_drops()
+    if drops.empty:
+        return []
+    mine = drops[(drops["user_id"] == int(user_id)) &
+                 (drops["chat_id"] == int(chat_id))].copy()
+    if mine.empty:
+        return []
+    mine = mine.dropna(subset=["_dt"]).sort_values("_dt", ascending=False).head(limit)
+    return [row for _, row in mine.iterrows()]
+
+
+def get_last_rarity_for(user_id, chat_id=None):
+    """Редкость последней карточки. chat_id=None — берём последнюю игру в любом чате."""
+    drops = load_drops()
+    if not drops.empty:
+        mine = drops[drops["user_id"] == int(user_id)].copy()
+        if chat_id is not None:
+            mine = mine[mine["chat_id"] == int(chat_id)]
+        mine = mine.dropna(subset=["_dt"])
+        if not mine.empty:
+            row = mine.sort_values("_dt").iloc[-1]
+            r = normalize_rarity(row.get("rarity"))
+            if r:
+                return r
+    users = load_users()
+    if users.empty:
+        return ""
+    mine = users[users["user_id"] == int(user_id)].copy()
+    if chat_id is not None:
+        mine = mine[mine["chat_id"] == int(chat_id)]
+    else:
+        mine["_lt"] = pd.to_datetime(mine["last_command_time"], errors="coerce")
+        mine = mine.sort_values("_lt", ascending=False)
+    if mine.empty:
+        return ""
+    return normalize_rarity(mine.iloc[0]["last_rarity"])
+
+
 async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat = update.effective_chat
@@ -1569,13 +1961,69 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_row.empty:
         await update.message.reply_text("У тебя пока нет жуков. Напиши /bugs!")
         return
-    collection = collection_dict(user_row.iloc[0]["collection_json"])
+    row = user_row.iloc[0]
+    collection = collection_dict(row["collection_json"])
     total_bugs = sum(collection.values())
-    text = (f"👤 <b>Профиль {esc(user.first_name)}</b>\n\n"
-            f"🐞 Всего собрано: <b>{total_bugs}</b>\n"
-            f"📦 Уникальных видов: <b>{len(collection)}</b>\n\n<b>Твоя коллекция:</b>\n")
-    for bug, count in sorted(collection.items(), key=lambda x: x[1], reverse=True)[:10]:
-        text += f"• {esc(bug)} — {count} шт.\n"
+    counts = parse_rarity_counts(row.get("rarity_json"))
+    if sum(counts.values()) == 0 and total_bugs > 0:
+        counts["Нищий"] = total_bugs
+    text = (
+        f"👤 <b>Профиль {esc(user.first_name)}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🐞 Всего жуков: <b>{total_bugs}</b>\n"
+        f"📦 Уникальных видов: <b>{len(collection)}</b>\n\n"
+        "🏅 <b>По редкости:</b>\n"
+    )
+    for r in ("Блатной", "Мажор", "Обычный", "Нищий"):
+        text += f"{RARITY_EMOJI[r]} {r} — <b>{counts.get(r, 0)}</b>\n"
+
+    drops = recent_drops(user_id, chat_id, 10)
+    if drops:
+        text += "\n🕘 <b>Последние 10 жуков:</b>\n"
+        for i, drop in enumerate(drops, 1):
+            r = normalize_rarity(drop.get("rarity"))
+            when = fmt_dt(drop.get("_dt"), "%d.%m %H:%M")
+            r_text = f"{RARITY_EMOJI[r]} {r}" if r else "—"
+            text += (f"{i}. <b>{esc(drop.get('bug_name'))}</b> — {r_text} · {when}\n")
+    else:
+        text += "\n🕘 <b>Последние 10 жуков:</b>\n"
+        text += "<i>История появится после новых карточек. Пока топ коллекции:</i>\n"
+        for bug, count in sorted(collection.items(), key=lambda x: x[1],
+                                 reverse=True)[:10]:
+            text += f"• {esc(bug)} — {count} шт.\n"
+
+    text += "\n🍀 Шансы на следующую карточку: /shans"
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def shans_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+    chat_id = None if chat.type == "private" else int(chat.id)
+    last = get_last_rarity_for(user.id, chat_id)
+    current = rarity_chances(last or None)
+
+    text = "🍀 <b>Шансы редкостей</b>\n\n"
+    if last:
+        text += (f"Твоя последняя карточка: {RARITY_EMOJI[last]} "
+                 f"<b>{esc(last)}</b>\n\n")
+    else:
+        text += "У тебя ещё нет карточек — шансы базовые.\n\n"
+    text += "<b>Шансы следующей карточки:</b>\n"
+    for r in RARITIES:
+        text += f"{RARITY_EMOJI[r]} {r} — <b>{current[r]:g}%</b>\n"
+    text += "\n<b>Базовые шансы:</b>\n"
+    for r in RARITIES:
+        text += f"• {r} — {RARITY_BASE[r]}%\n"
+    if last:
+        diffs = []
+        for r in RARITIES:
+            d = current[r] - RARITY_BASE[r]
+            if d:
+                sign = "+" if d > 0 else ""
+                diffs.append(f"{r} {sign}{d:g}%")
+        if diffs:
+            text += "\n📊 Изменение от последней карточки: " + ", ".join(diffs)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
@@ -1618,7 +2066,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /spin — Прокрутка: 1 раз в 12 ч на группу, шанс 15% сбросить кулдаун всей группе\n"
         "• /promo КОД — Ввести промокод из розыгрыша (в личке с ботом)\n"
         "• /ref — Реферальная ссылка (+3 жука)\n"
-        "• /profile — Моя коллекция\n"
+        "• /profile — Моя коллекция и редкости\n"
+        "• /shans — Шансы редкостей\n"
         "• /top — Топ игроков группы\n"
         "• /help — Помощь"
     )
@@ -1827,6 +2276,8 @@ async def build_full_report(app) -> str:
     claims = load_claims()
     promos = load_promos()
     spins = load_spins()
+    drops = load_drops()
+    loot = load_loot()
     analytics = _read_csv(ANALYTICS_FILE, ANALYTICS_COLUMNS)
     agg = chat_aggregates()
     table = daily_table(None)
@@ -2061,6 +2512,40 @@ async def build_full_report(app) -> str:
     # ---- 14 ----
     R.append("--- 14. КОМАНДЫ АНАЛИТИКИ ---")
     R.append(" · ".join(ANALYTICS_COMMANDS))
+    R.append("")
+
+    # ---- 15 ----
+    R.append("--- 15. РЕДКОСТИ КАРТОЧЕК ---")
+    rarity_totals = {r: 0 for r in RARITIES}
+    for _, row in users.iterrows():
+        counts = parse_rarity_counts(row.get("rarity_json"))
+        if sum(counts.values()) == 0:
+            total = collection_total(row.get("collection_json"))
+            if total:
+                counts["Нищий"] = total
+        for r in RARITIES:
+            rarity_totals[r] += int(counts.get(r, 0))
+    total_cards = sum(rarity_totals.values())
+    R.append(f"Всего карточек: {total_cards}")
+    for r in RARITIES:
+        pct = (rarity_totals[r] / total_cards * 100) if total_cards else 0
+        R.append(f"{RARITY_EMOJI[r]} {r}: {rarity_totals[r]} ({pct:.1f}%)")
+    if not drops.empty:
+        R.append(f"Записей в drops.csv: {len(drops)}")
+    R.append("")
+
+    # ---- 16 ----
+    R.append("--- 16. ОБРОНЕННЫЕ КАРТЫ В НЕАКТИВНЫХ ГРУППАХ ---")
+    if loot.empty:
+        R.append("Нет данных.")
+    else:
+        statuses = loot["status"].astype(str).value_counts().to_dict()
+        R.append(f"Всего: {len(loot)} | " + ", ".join(
+            f"{k}: {v}" for k, v in statuses.items()))
+        for _, row in loot.tail(20).iterrows():
+            R.append(f"{fmt_dt(row['dropped_at'])} | чат {fmt_id(row['chat_id'])} | "
+                     f"{row['bug_name']} ({row['rarity']}) | статус {row['status']} | "
+                     f"забрал {fmt_id(row['claimed_by'])}")
     R.append("")
     R.append("=" * 64)
     R.append("КОНЕЦ ОТЧЁТА")
@@ -2714,6 +3199,219 @@ async def promo_worker(app):
         await asyncio.sleep(PROMO_WORKER_INTERVAL)
 
 
+# =====================================================================================
+#                      ОБРОНЕННЫЕ КАРТЫ В НЕАКТИВНЫХ ГРУППАХ
+# =====================================================================================
+
+def _loot_caption(bug_name, rarity) -> str:
+    return (
+        "🎁 <b>Кто-то обронил карту — успей забрать!</b>\n\n"
+        f"<b>{esc(bug_name)}</b>\n"
+        f"{rarity_line(rarity)}\n\n"
+        "Нажми на кнопку ниже, чтобы добавить жука в свою коллекцию."
+    )
+
+
+def _loot_keyboard(drop_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🎁 Забрать карту", callback_data=f"loot_claim:{int(drop_id)}")
+    ]])
+
+
+async def _send_loot_message(app, chat_id, text, keyboard):
+    """Отправляет текстовую карточку. Возвращает (message, ошибка)."""
+    try:
+        sent = await app.bot.send_message(chat_id=chat_id, text=text,
+                                          parse_mode=ParseMode.HTML,
+                                          reply_markup=keyboard)
+        return sent, ""
+    except Exception as e:
+        return None, str(e)
+
+
+async def _process_loot_drops(app):
+    """Раз в проверку ищет группы, где не играли больше N дней, и кидает карту."""
+    chats = load_chats()
+    if chats.empty:
+        return 0
+    bug_list = get_bug_list()
+    if not bug_list:
+        return 0
+    now = _now()
+    loot = load_loot()
+    next_id = 1
+    if not loot.empty:
+        ids = pd.to_numeric(loot["drop_id"], errors="coerce").dropna()
+        next_id = int(ids.max()) + 1 if not ids.empty else 1
+    threshold = timedelta(days=LOOT_INACTIVITY_DAYS)
+    sent_count = 0
+
+    for i, row in chats.iterrows():
+        if _num(row.get("active"), 0) != 1:
+            continue
+        cid = _num(row.get("chat_id"), None)
+        if cid is None:
+            continue
+
+        last_game = (parse_dt(row.get("last_game_at")) or
+                     parse_dt(row.get("last_seen_at")) or
+                     parse_dt(row.get("first_seen_at")))
+        if last_game is None or now - last_game < threshold:
+            continue
+
+        previous = loot[loot["chat_id"] == cid] if not loot.empty else loot
+        active_idx = []
+        if not previous.empty:
+            last_drop = pd.to_datetime(previous["dropped_at"], errors="coerce").max()
+            # одна карта на период тишины: если после последней игры карту уже
+            # кидали — ждём, пока в группе снова не начнут играть
+            if pd.notna(last_drop) and last_drop.to_pydatetime() >= last_game:
+                continue
+            active_idx = previous.index[previous["status"] == "active"].tolist()
+
+        bug_name = random.choice(bug_list)
+        rarity = roll_rarity(None)
+        text = _loot_caption(bug_name, rarity)
+        keyboard = _loot_keyboard(next_id)
+
+        sent = None
+        last_err = ""
+        image_path = get_bug_image_path(bug_name)
+        if image_path and os.path.exists(image_path):
+            try:
+                with open(image_path, "rb") as photo:
+                    sent = await app.bot.send_photo(
+                        chat_id=cid, photo=photo, caption=text[:1024],
+                        parse_mode=ParseMode.HTML, reply_markup=keyboard)
+            except Exception as e:
+                last_err = str(e)
+                logger.warning("Не удалось отправить фото-карту в %s: %s", cid, e)
+        if sent is None:
+            sent, err = await _send_loot_message(app, cid, text, keyboard)
+            if err:
+                last_err = err
+        if sent is None:
+            err = last_err.lower()
+            if any(s in err for s in ("kicked", "not found", "deactivated",
+                                      "chat not found", "user is deactivated")):
+                mark_chat_left(cid)
+            logger.warning("Не удалось отправить оброненную карту в %s: %s", cid, last_err)
+            continue
+
+        # новая карта отправлена — старые активные карты в этом чате закрываем
+        for j in active_idx:
+            loot.at[j, "status"] = "expired"
+
+        new_row = {
+            "drop_id": int(next_id),
+            "chat_id": int(cid),
+            "message_id": int(getattr(sent, "message_id", 0) or 0),
+            "bug_name": bug_name,
+            "rarity": rarity,
+            "dropped_at": now.isoformat(),
+            "status": "active",
+            "claimed_by": "",
+            "claimed_at": "",
+        }
+        loot = pd.concat([loot, pd.DataFrame([new_row])], ignore_index=True)
+        save_loot(loot)
+        next_id += 1
+        sent_count += 1
+        logger.info("Оброненная карта в чат %s: %s (%s)", cid, bug_name, rarity)
+
+    return sent_count
+
+
+async def loot_worker(app):
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await _process_loot_drops(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("loot_worker error")
+        await asyncio.sleep(LOOT_CHECK_INTERVAL)
+
+
+async def loot_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопка «Забрать карту» у оброненной карты."""
+    query = update.callback_query
+    data = str(getattr(query, "data", "") or "")
+    if not data.startswith("loot_claim:"):
+        await query.answer()
+        return
+    user = update.effective_user
+    chat = update.effective_chat
+    try:
+        drop_id = int(data.split(":", 1)[1])
+    except Exception:
+        await query.answer("Некорректная карта", show_alert=True)
+        return
+
+    loot = load_loot()
+    idx = loot.index[loot["drop_id"] == drop_id] if not loot.empty else []
+    if len(idx) == 0:
+        await query.answer("Карта не найдена", show_alert=True)
+        return
+    i = idx[0]
+    row = loot.iloc[i]
+    status = str(row.get("status", "")).strip()
+    if status != "active":
+        msg = "Эту карту уже забрали" if status == "claimed" else "Карта уже недоступна"
+        await query.answer(msg, show_alert=True)
+        return
+    if _num(row.get("chat_id"), None) != int(chat.id):
+        await query.answer("Эта карта из другого чата", show_alert=True)
+        return
+
+    bug_name = str(row.get("bug_name", "")).strip()
+    rarity = normalize_rarity(row.get("rarity")) or roll_rarity(None)
+    if not bug_name:
+        await query.answer("Карта повреждена", show_alert=True)
+        return
+
+    info = grant_bug_to_user(user.id, user.username or user.first_name,
+                             int(chat.id), bug_name, rarity=rarity, source="loot")
+    log_event(user.id, int(chat.id), "loot_claim", bug_name)
+
+    loot.at[i, "status"] = "claimed"
+    loot.at[i, "claimed_by"] = str(int(user.id))
+    loot.at[i, "claimed_at"] = _now_iso()
+    save_loot(loot)
+
+    await query.answer("Карта твоя! 🎉")
+    new_text = (
+        f"🎁 Карту забрал {user.mention_html()}!\n\n"
+        f"<b>{esc(bug_name)}</b>\n"
+        f"{rarity_line(rarity)}\n\n"
+        f"{rarity_boost_line(rarity)}\n\n"
+        "Жук добавлен в коллекцию. Открыть профиль: /profile"
+    )
+    updated = False
+    empty_kb = InlineKeyboardMarkup([])
+    try:
+        await query.edit_message_caption(caption=new_text[:1024],
+                                         parse_mode=ParseMode.HTML,
+                                         reply_markup=empty_kb)
+        updated = True
+    except Exception:
+        pass
+    if not updated:
+        try:
+            await query.edit_message_text(text=new_text, parse_mode=ParseMode.HTML,
+                                          reply_markup=empty_kb)
+            updated = True
+        except Exception:
+            pass
+    if not updated:
+        try:
+            await context.bot.send_message(chat_id=chat.id, text=new_text,
+                                           parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+
+
 async def game_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
@@ -2902,7 +3600,9 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return
 
     # карточка в ту группу, где играл последний раз
-    add_bug_to_user(user.id, user.username or user.first_name, chat_id, bug_name)
+    info = grant_bug_to_user(user.id, user.username or user.first_name,
+                             chat_id, bug_name, source="promo")
+    rarity = info["rarity"]
     log_event(user.id, chat_id, "promo_claim", f"{code}:{bug_name}")
 
     chats = load_chats()
@@ -2915,6 +3615,8 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
     caption = (
         "🎁 <b>Промокод активирован!</b>\n\n"
         f"{user.mention_html()} получает карточку <b>{esc(bug_name)}</b>!\n"
+        f"{rarity_line(rarity)}\n\n"
+        f"{rarity_boost_line(rarity)}\n\n"
         f"Промокод: <code>{esc(code)}</code> · осталось карточек: <b>{result['left']}</b>"
     )
 
@@ -2936,13 +3638,15 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
         where = (f"в группу «{esc(group_title)}»" if group_title.strip()
                  else "в группу, где ты играл последним")
         await update.message.reply_text(
-            f"✅ Код принят! Карточка <b>{esc(bug_name)}</b> отправлена {where}.\n"
+            f"✅ Код принят! Карточка <b>{esc(bug_name)}</b> "
+            f"({RARITY_EMOJI[rarity]} {esc(rarity)}) отправлена {where}.\n"
             f"Осталось карточек: <b>{result['left']}</b>",
             parse_mode=ParseMode.HTML,
         )
     else:
         await update.message.reply_text(
-            f"✅ Код принят! Карточка <b>{esc(bug_name)}</b> добавлена в твою коллекцию "
+            f"✅ Код принят! Карточка <b>{esc(bug_name)}</b> "
+            f"({RARITY_EMOJI[rarity]} {esc(rarity)}) добавлена в твою коллекцию "
             f"(группа <code>{chat_id}</code>).\n"
             f"Проверь /profile в этой группе.\n"
             f"Осталось карточек: <b>{result['left']}</b>",
@@ -3027,6 +3731,7 @@ async def spin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         spins = pd.concat([spins, pd.DataFrame([new_row])], ignore_index=True)
     save_spins(spins)
+    touch_chat_activity(chat_id, timestamp=now)
 
     log_event(user.id, chat_id, "spin", "reset" if success else "fail")
 
@@ -3082,6 +3787,8 @@ async def delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _write_csv(pd.DataFrame(columns=PROMOS_COLUMNS), PROMOS_FILE)
         _write_csv(pd.DataFrame(columns=CLAIMS_COLUMNS), CLAIMS_FILE)
         _write_csv(pd.DataFrame(columns=SPINS_COLUMNS), SPINS_FILE)
+        _write_csv(pd.DataFrame(columns=DROPS_COLUMNS), DROPS_FILE)
+        _write_csv(pd.DataFrame(columns=LOOT_COLUMNS), LOOT_FILE)
         await query.edit_message_text(
             "✅ <b>Все базы данных очищены!</b>\n"
             "<i>Реестр групп сохранён.</i>",
@@ -3136,6 +3843,8 @@ async def do_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (PROMOS_FILE, "promos.csv"),
         (CLAIMS_FILE, "promo_claims.csv"),
         (SPINS_FILE, "spins.csv"),
+        (DROPS_FILE, "drops.csv"),
+        (LOOT_FILE, "loot.csv"),
         (BUGS_LIST_FILE, "bugs_list.json"),
         (MAPPING_FILE, "mapping.json"),
     ]
@@ -3201,7 +3910,8 @@ async def post_init(application):
         BotCommand("spin", "🎡 Рулетка группы (12 ч)"),
         BotCommand("promo", "🎁 Ввести промокод"),
         BotCommand("ref", "🔗 Моя реф. ссылка"),
-        BotCommand("profile", "👤 Мой профиль"),
+        BotCommand("profile", "👤 Мой профиль и редкости"),
+        BotCommand("shans", "🍀 Шансы редкостей"),
         BotCommand("top", "🏆 Топ игроков"),
         BotCommand("help", "📜 Помощь"),
     ]
@@ -3236,13 +3946,15 @@ async def post_init(application):
 
     # фоновый воркер розыгрышей (без внешнего планировщика)
     application.bot_data["promo_task"] = asyncio.create_task(promo_worker(application))
+    # фоновый воркер оброненных карт в неактивных группах
+    application.bot_data["loot_task"] = asyncio.create_task(loot_worker(application))
 
 
 def main():
     if not BOT_TOKEN:
         print("❌ Не задан BOT_TOKEN (переменная окружения).")
         return
-    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.1...\n" + "=" * 40)
+    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.2...\n" + "=" * 40)
     init_csv_files()
     if not get_bug_list():
         download_and_extract_bugs()
@@ -3256,6 +3968,7 @@ def main():
     app.add_handler(CommandHandler("promo", promo_command))
     app.add_handler(CommandHandler("ref", ref_command))
     app.add_handler(CommandHandler("profile", profile_command))
+    app.add_handler(CommandHandler("shans", shans_command))
     app.add_handler(CommandHandler("top", top_command))
     app.add_handler(CommandHandler("help", help_command))
 
@@ -3294,6 +4007,8 @@ def main():
                                          pattern="^(confirm_delete|cancel_delete)$"))
     app.add_handler(CallbackQueryHandler(promo_broadcast_callback,
                                          pattern="^promo_(bc|no):"))
+    app.add_handler(CallbackQueryHandler(loot_claim_callback,
+                                         pattern="^loot_claim:"))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_error_handler(on_error)
 
