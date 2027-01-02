@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ЖУК-БОТ  v3.5
+ЖУК-БОТ  v3.6
 =============
 Полная совместимость со старыми базами данных (Users.csv, Sulki.csv, ex.csv,
 analytics.csv, bugs_list.json, mapping.json). При первом запуске бот сам
@@ -48,6 +48,11 @@ analytics.csv, bugs_list.json, mapping.json). При первом запуске
     auction_offers.csv, battles.csv.
 17) Для ADMIN_ID кулдаун /bugs — 10 секунд вместо 12 часов.
 18) Если желуди удвоены за вторую группу, в сообщении о карточке пишется причина.
+19) /ads — публичная сводка для рекламодателей: люди в группах, число групп,
+    пиковый час и график активности по Екатеринбургу (UTC+5).
+20) /ex и /exall — графики роста суммарной аудитории по группам и числа
+    обращений к боту. Аудитория сохраняется в audience.csv срезом в 12:00 ЕКБ.
+    /hours строится по Екатеринбургу; /stats показывает число обращений.
 
 УСТАНОВКА
 ---------
@@ -69,7 +74,7 @@ import time
 import logging
 import zipfile
 import urllib.parse
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
 from collections import OrderedDict
 
 import pandas as pd
@@ -89,6 +94,7 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ChatMemberHandler,
+    TypeHandler,
     filters,
 )
 
@@ -103,6 +109,7 @@ except Exception:  # pragma: no cover
 # =====================================================================================
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+YEKAT_TZ = timezone(timedelta(hours=5))  # Екатеринбург, UTC+5 без перехода на летнее время
 YANDEX_TOKEN = "y0__wgBELWr7MIHGNuWAyCsvq7BGTDq4puDCH-DErd6M12ptPH6G-hTU0f8qayp"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 6597229121))
 
@@ -136,6 +143,7 @@ CARD_DROPS_FILE = os.path.join(DATA_DIR, "card_drops.csv")  # карты с кн
 AUCTIONS_FILE = os.path.join(DATA_DIR, "auctions.csv")      # лоты аукциона
 OFFERS_FILE = os.path.join(DATA_DIR, "auction_offers.csv")  # предложения цены
 BATTLES_FILE = os.path.join(DATA_DIR, "battles.csv")        # вызовы на бой (PvP и карты)
+AUDIENCE_FILE = os.path.join(DATA_DIR, "audience.csv")      # ежедневный срез аудитории в 12:00 (Екатеринбург)
 
 REPORT_FILE = os.path.join(DATA_DIR, "full_analytics_report.txt")
 
@@ -195,8 +203,30 @@ def _now() -> datetime:
     return datetime.now()
 
 
+def _now_ekb() -> datetime:
+    """Текущее время в Екатеринбурге (UTC+5)."""
+    return datetime.now(timezone.utc).astimezone(YEKAT_TZ)
+
+
 def _now_iso() -> str:
     return _now().isoformat()
+
+
+def _to_ekb_naive(value):
+    """Переводит сохранённое наивное время сервера в наивное время Екатеринбурга."""
+    if isinstance(value, pd.Timestamp):
+        dt = value.to_pydatetime()
+    else:
+        dt = parse_dt(value)
+    if dt is None:
+        return None
+    try:
+        if dt.tzinfo is not None:
+            return dt.astimezone(YEKAT_TZ).replace(tzinfo=None)
+        # parse_dt уже снял tzinfo; считаем, что это локальное время сервера
+        return dt.astimezone().astimezone(YEKAT_TZ).replace(tzinfo=None)
+    except Exception:
+        return dt
 
 
 def parse_dt(value):
@@ -471,6 +501,7 @@ OFFERS_COLUMNS = ["offer_id", "auction_id", "buyer_id", "price", "status",
 BATTLES_COLUMNS = ["battle_id", "mode", "chat_id", "message_id", "challenger_id",
                    "challenger_card_id", "opponent_id", "opponent_card_id",
                    "status", "created_at", "resolved_at", "winner_id"]
+AUDIENCE_COLUMNS = ["date", "total_members", "groups_count", "total_users", "created_at"]
 
 
 def _read_csv(path: str, columns) -> pd.DataFrame:
@@ -807,6 +838,23 @@ def save_battles(df: pd.DataFrame):
     _write_csv(df, BATTLES_FILE)
 
 
+def load_audience() -> pd.DataFrame:
+    df = _read_csv(AUDIENCE_FILE, AUDIENCE_COLUMNS)
+    if df.empty:
+        return pd.DataFrame(columns=AUDIENCE_COLUMNS)
+    df = _to_str(df, ["date", "created_at"])
+    for col in ("total_members", "groups_count", "total_users"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    return df
+
+
+def save_audience(df: pd.DataFrame):
+    for col in ("total_members", "groups_count", "total_users"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    _write_csv(df, AUDIENCE_FILE)
+
+
 def next_id(df: pd.DataFrame, col: str) -> int:
     if df.empty or col not in df.columns:
         return 1
@@ -833,6 +881,7 @@ def init_csv_files():
     _ensure_file(AUCTIONS_FILE, AUCTIONS_COLUMNS)
     _ensure_file(OFFERS_FILE, OFFERS_COLUMNS)
     _ensure_file(BATTLES_FILE, BATTLES_COLUMNS)
+    _ensure_file(AUDIENCE_FILE, AUDIENCE_COLUMNS)
 
     # миграция Users.csv: добавляем недостающие колонки старым базам
     try:
@@ -2123,7 +2172,7 @@ def monthly_table(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def hourly_counts(days=None, actions=ACTIVITY_ACTIONS):
-    """24 значения — активность по часам (по времени сервера)."""
+    """24 значения — активность по часам по Екатеринбургу (UTC+5)."""
     ev = load_events()
     zeros = [0] * 24
     if ev.empty:
@@ -2137,8 +2186,52 @@ def hourly_counts(days=None, actions=ACTIVITY_ACTIONS):
         ev = ev[ev["_dt"] >= edge]
     if ev.empty:
         return zeros
-    counts = ev["_dt"].dt.hour.value_counts()
+    hours = []
+    for dt in ev["_dt"].tolist():
+        ekb = _to_ekb_naive(dt)
+        if ekb is not None:
+            hours.append(ekb.hour)
+    if not hours:
+        return zeros
+    counts = pd.Series(hours).value_counts()
     return [int(counts.get(h, 0)) for h in range(24)]
+
+
+def requests_table(days=None) -> pd.DataFrame:
+    """Обращения к боту по дням.
+
+    Для новых дней считаются централизованно записанные события `request`
+    (команды, нажатия кнопок, сообщения в личке). Для старых дней, где таких
+    событий ещё нет, используется число всех событий из ex.csv.
+    """
+    ev = load_events()
+    cols = ["date", "requests"]
+    if ev.empty:
+        return pd.DataFrame(columns=cols)
+    ev = ev.dropna(subset=["_dt"]).copy()
+    if ev.empty:
+        return pd.DataFrame(columns=cols)
+    ev["_date"] = ev["_dt"].dt.strftime("%Y-%m-%d")
+    total_by_day = ev.groupby("_date").size()
+    request_by_day = ev[ev["action"].astype(str) == "request"].groupby("_date").size()
+    rows = []
+    for day, total_n in total_by_day.items():
+        req_n = int(request_by_day.get(day, 0))
+        rows.append({"date": str(day), "requests": req_n if req_n > 0 else int(total_n)})
+    df = pd.DataFrame(rows, columns=cols).sort_values("date").reset_index(drop=True)
+    if days:
+        end = date.today()
+        start = end - timedelta(days=days - 1)
+        idx = pd.date_range(start, end, freq="D").strftime("%Y-%m-%d")
+        df = (df.set_index("date")
+                .reindex(idx)
+                .fillna(0)
+                .astype(int)
+                .reset_index()
+                .rename(columns={"index": "date"}))
+        df["date"] = idx
+        df["requests"] = pd.to_numeric(df["requests"], errors="coerce").fillna(0).astype(int)
+    return df
 
 
 def funnel_stats():
@@ -2269,6 +2362,30 @@ def all_chat_ids():
     return list(OrderedDict.fromkeys(ids))
 
 
+def group_chat_ids_from_db(active_only=True):
+    """Только группы (отрицательные chat_id), где стоит бот."""
+    ids = []
+    known = set()
+    chats = load_chats()
+    if not chats.empty:
+        for _, r in chats.iterrows():
+            cid = _num(r["chat_id"], None)
+            if cid is None or cid >= 0:
+                continue
+            known.add(cid)
+            if active_only and _num(r["active"], 0) != 1:
+                continue
+            ids.append(cid)
+    users = load_users()
+    if not users.empty:
+        for cid in users["chat_id"].dropna().unique().tolist():
+            c = _num(cid, None)
+            # Группы из старых баз, которых ещё нет в реестре chats.csv.
+            if c is not None and c < 0 and c not in known and c not in ids:
+                ids.append(c)
+    return list(OrderedDict.fromkeys(ids))
+
+
 # =====================================================================================
 #                                    ГРАФИКИ
 # =====================================================================================
@@ -2291,12 +2408,24 @@ def chart_url(config, width=760, height=340):
             + f"&w={width}&h={height}&bkg=white")
 
 
+def _rgba_color(color: str, alpha: float) -> str:
+    """HEX-цвет -> rgba с нужной прозрачностью (так QuickChart точно рисует альфу)."""
+    s = str(color or "#36a64f").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    try:
+        r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except Exception:
+        r, g, b = 54, 166, 79
+    return f"rgba({r}, {g}, {b}, {max(0.0, min(1.0, alpha)):.2f})"
+
+
 def _line_dataset(label, values, color):
     return {
         "label": label,
         "data": [int(v) for v in values],
         "borderColor": color,
-        "backgroundColor": color + "33",
+        "backgroundColor": _rgba_color(color, 0.30),
         "fill": True,
         "tension": 0.3,
         "pointRadius": 2,
@@ -2308,7 +2437,7 @@ def _bar_dataset(label, values, color):
     return {
         "label": label,
         "data": [int(v) for v in values],
-        "backgroundColor": color,
+        "backgroundColor": _rgba_color(color, 0.55),
         "borderColor": color,
         "borderWidth": 1,
     }
@@ -2327,11 +2456,14 @@ async def fetch_chart_image(url):
     return None
 
 
-async def send_chart(context, chat_id, config, caption, fallback_text=""):
+async def send_chart(context, chat_id, config, caption, fallback_text="",
+                     with_footer=True):
     """Отправляет график; если сервис недоступен — текстовую таблицу."""
     url = chart_url(config)
     img = await fetch_chart_image(url)
-    caption_full = cap_with_footer(caption)
+    caption_full = cap_with_footer(caption) if with_footer else (
+        caption if len(caption) <= 1024 else balance_html(caption[:1024])
+    )
     if img is not None:
         try:
             await context.bot.send_photo(chat_id=chat_id, photo=img,
@@ -2348,7 +2480,8 @@ async def send_chart(context, chat_id, config, caption, fallback_text=""):
     except Exception as e:
         logger.warning("send_photo by url failed: %s", e)
 
-    text = f"{caption}\n\n{fallback_text or 'График временно недоступен.'}\n\n{analytics_footer()}"
+    tail = f"\n\n{analytics_footer()}" if with_footer else ""
+    text = f"{caption}\n\n{fallback_text or 'График временно недоступен.'}{tail}"
     for part in split_text(text):
         await context.bot.send_message(chat_id=chat_id, text=balance_html(part),
                                        parse_mode=ParseMode.HTML,
@@ -2428,6 +2561,33 @@ async def log_admin_cmd(update: Update, name: str):
         pass
 
 
+async def count_bot_interaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Централизованно считает обращения к боту для /stats и графиков /ex."""
+    try:
+        counted = False
+        detail = ""
+        if update.callback_query is not None:
+            counted = True
+            data = str(update.callback_query.data or "")
+            detail = "callback:" + (data.split(":", 1)[0] if data else "")
+        elif update.message is not None:
+            msg = update.message
+            chat = update.effective_chat
+            text = (msg.text or "").strip()
+            if text.startswith("/"):
+                counted = True
+                detail = "command:" + text.split()[0].lstrip("/").split("@")[0]
+            elif chat is not None and chat.type == "private":
+                counted = True
+                detail = "private_message"
+        if counted and update.effective_user is not None:
+            log_event(update.effective_user.id,
+                      update.effective_chat.id if update.effective_chat else None,
+                      "request", detail)
+    except Exception:
+        logger.exception("count_bot_interaction error")
+
+
 async def refresh_member_counts(app, chat_ids, limit=150, concurrency=8, timeout=4):
     """Параллельно (но аккуратно) узнаёт реальное число участников групп."""
     result = {}
@@ -2447,6 +2607,103 @@ async def refresh_member_counts(app, chat_ids, limit=150, concurrency=8, timeout
 
     await asyncio.gather(*(one(c) for c in ids))
     return result
+
+
+def upsert_audience_row(data, date_str=None, created_at=None):
+    today = date_str or _now_ekb().strftime("%Y-%m-%d")
+    row = {
+        "date": str(today),
+        "total_members": int(data.get("total_members", 0)),
+        "groups_count": int(data.get("groups_count", 0)),
+        "total_users": int(data.get("total_users", 0)),
+        "created_at": created_at or _now_ekb().isoformat(),
+    }
+    aud = load_audience()
+    if not aud.empty:
+        m = aud.index[aud["date"].astype(str) == str(today)]
+        if len(m) > 0:
+            for k, v in row.items():
+                aud.at[m[0], k] = v
+            save_audience(aud)
+            return row
+    aud = pd.concat([aud, pd.DataFrame([row])], ignore_index=True)
+    save_audience(aud)
+    return row
+
+
+async def collect_live_audience(app):
+    """Текущая сумма участников всех групп с ботом + число групп и игроков."""
+    ids = group_chat_ids_from_db(active_only=True)
+    counts = await refresh_member_counts(app, ids, limit=300, concurrency=6, timeout=6)
+    update_member_counts(counts)
+    cached = {}
+    chats = load_chats()
+    if not chats.empty:
+        for _, r in chats.iterrows():
+            cid = _num(r.get("chat_id"), None)
+            if cid in ids:
+                n = _num(r.get("member_count"), 0)
+                if n:
+                    cached[cid] = n
+    total_members = 0
+    for cid in ids:
+        n = counts.get(cid)
+        if n is None:
+            n = cached.get(cid, 0)
+        total_members += int(n or 0)
+    users = load_users()
+    total_users = int(users["user_id"].nunique()) if not users.empty else 0
+    return {
+        "total_members": int(total_members),
+        "groups_count": int(len(ids)),
+        "total_users": int(total_users),
+        "created_at": _now_ekb().isoformat(),
+    }
+
+
+async def ensure_audience_snapshot(app, force=False, allow_before_noon=False):
+    """Ежедневный срез в 12:00 по Екатеринбургу (один на дату)."""
+    now_ekb = _now_ekb()
+    today = now_ekb.strftime("%Y-%m-%d")
+    aud = load_audience()
+    row = None
+    if not aud.empty:
+        m = aud.index[aud["date"].astype(str) == today]
+        if len(m) > 0:
+            row = aud.iloc[m[0]].to_dict()
+    if row is not None and not force:
+        if now_ekb.hour < 12:
+            return row
+        created = parse_dt(row.get("created_at"))
+        if created is None or created.hour >= 12:
+            return row
+    if row is None and not force and not allow_before_noon and now_ekb.hour < 12:
+        return None
+    live = await collect_live_audience(app)
+    return upsert_audience_row(live, date_str=today)
+
+
+def audience_table(days=None) -> pd.DataFrame:
+    aud = load_audience()
+    if aud.empty:
+        return pd.DataFrame(columns=["date", "total_members", "groups_count", "total_users"])
+    aud = aud.sort_values("date").drop_duplicates("date", keep="last")
+    end = _now_ekb().date()
+    if days:
+        start = end - timedelta(days=days - 1)
+        idx = pd.date_range(start, end, freq="D").strftime("%Y-%m-%d")
+    else:
+        dmin = pd.to_datetime(aud["date"], errors="coerce").min()
+        if pd.isna(dmin):
+            return pd.DataFrame(columns=["date", "total_members", "groups_count", "total_users"])
+        start = dmin.date()
+        idx = pd.date_range(start, end, freq="D").strftime("%Y-%m-%d")
+    df = aud.set_index("date").reindex(idx)
+    for col in ("total_members", "groups_count", "total_users"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+        df[col] = df[col].ffill().fillna(0).astype(int)
+    df.index.name = "date"
+    return df.reset_index()
 
 
 # =====================================================================================
@@ -3293,6 +3550,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /promo КОД — Ввести промокод (в личке с ботом)\n"
         "• /ref — Реферальная ссылка (+1 жук)\n"
         "• /top — Топ игроков группы\n"
+        "• /ads — Статистика для рекламодателей\n"
         "• /cancel — Отменить начатое действие\n"
         "• /help — Помощь"
     )
@@ -4556,6 +4814,14 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         edge = _now() - timedelta(days=7)
         starts_7d = int(((events["action"] == "start") & (events["_dt"] >= edge)).sum())
 
+    req_table = requests_table()
+    requests_total = int(req_table["requests"].sum()) if not req_table.empty else 0
+    requests_7d = 0
+    if not events.empty:
+        edge = _now() - timedelta(days=7)
+        req_events = events[(events["action"] == "request") & (events["_dt"] >= edge)]
+        requests_7d = int(len(req_events))
+
     dau = 0
     if not events.empty:
         today_edge = _now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -4583,7 +4849,9 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Людей в группах (реально): <b>{total_people}</b>\n"
         f"• Активных групп: <b>{active_groups}</b>\n"
         f"• Групп с ошибкой доступа: <b>{dead_groups}</b>\n"
-        f"• Всего групп в реестре: <b>{len(chat_ids)}</b>\n\n"
+        f"• Всего групп в реестре: <b>{len(chat_ids)}</b>\n"
+        f"• Обращений к боту (команды, кнопки и т.д.): <b>{requests_total}</b>\n"
+        f"• Обращений за 7 дней: <b>{requests_7d}</b>\n\n"
         "🎮 <b>Вовлечённость:</b>\n"
         f"• Уникальных игроков: <b>{unique_players}</b>\n"
         f"• Всего записей в базе: <b>{total_records}</b>\n"
@@ -4607,7 +4875,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Всего нажатий /bugs: <b>{bugs_total}</b>\n"
         f"• За 7 дней: <b>{bugs_7d}</b>\n"
         f"• Сегодня: <b>{bugs_today}</b>\n"
-        f"• Пиковый час (7 дней): <b>{peak:02d}:00–{peak:02d}:59</b>\n\n"
+        f"• Пиковый час (7 дней, ЕКБ): <b>{peak:02d}:00–{peak:02d}:59</b>\n\n"
         "🎡 <b>Спины:</b>\n"
         f"• Прокруток: <b>{spins_total}</b>\n"
         f"• Сбросов кулдауна группы: <b>{resets_total}</b>\n\n"
@@ -4960,20 +5228,74 @@ def _short_labels(df):
     return labels
 
 
+def _requests_for_dates(req_df, dates):
+    if req_df is None or req_df.empty:
+        return [0] * len(dates)
+    mp = dict(zip(req_df["date"].astype(str), req_df["requests"].astype(int)))
+    return [int(mp.get(str(d), 0)) for d in dates]
+
+
+def _requests_for_months(req_df, months):
+    if req_df is None or req_df.empty:
+        return [0] * len(months)
+    tmp = req_df.copy()
+    tmp["month"] = tmp["date"].astype(str).str.slice(0, 7)
+    mp = tmp.groupby("month")["requests"].sum().to_dict()
+    return [int(mp.get(str(m), 0)) for m in months]
+
+
 async def ex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     await log_admin_cmd(update, "ex")
+    try:
+        await ensure_audience_snapshot(context.application, allow_before_noon=True)
+    except Exception:
+        logger.exception("ex: не удалось собрать срез аудитории")
     df = daily_table(7)
     labels = _short_labels(df)
-    bugs = df["bugs_total"].tolist()
-    new_users = df["new_users"].tolist()
-    starts = df["starts"].tolist()
+    dates = df["date"].astype(str).tolist()
+    bugs = df["bugs_total"].astype(int).tolist()
+    new_users = df["new_users"].astype(int).tolist()
+    starts = df["starts"].astype(int).tolist()
 
     total_bugs = sum(int(x) for x in bugs)
     total_new = sum(int(x) for x in new_users)
     total_starts = sum(int(x) for x in starts)
 
+    # 1. Новый график: рост суммарной аудитории по группам
+    aud = audience_table(7)
+    if aud.empty:
+        aud = pd.DataFrame({"date": dates, "total_members": [0] * len(dates)})
+    aud_labels = _short_labels(aud)
+    aud_values = aud["total_members"].astype(int).tolist()
+    cap_aud = (
+        "📊 <b>Рост суммарной аудитории по группам за 7 дней</b>\n"
+        f"Сейчас в группах: <b>{aud_values[-1] if aud_values else 0}</b> · "
+        f"Групп: <b>{int(aud['groups_count'].iloc[-1]) if 'groups_count' in aud and not aud.empty else 0}</b>\n"
+        "<i>Срез собирается каждый день в 12:00 по Екатеринбургу.</i>"
+    )
+    await send_chart(context, update.effective_chat.id,
+                     _chart_config("line", aud_labels,
+                                   [_line_dataset("Суммарная аудитория", aud_values, "#673ab7")],
+                                   "Рост аудитории за 7 дней"),
+                     cap_aud, fallback_text=_table_fallback(aud_labels, aud_values, "чел."))
+
+    # 2. Новый график: обращения к боту
+    req7 = requests_table(7)
+    req_values = _requests_for_dates(req7, dates)
+    total_requests = sum(int(x) for x in req_values)
+    cap_req = (
+        "🔁 <b>Обращения к боту за 7 дней</b>\n"
+        f"Всего нажатий команд, кнопок и сообщений: <b>{total_requests}</b>"
+    )
+    await send_chart(context, update.effective_chat.id,
+                     _chart_config("bar", labels,
+                                   [_bar_dataset("Обращения", req_values, "#ff5722")],
+                                   "Обращения к боту за 7 дней"),
+                     cap_req, fallback_text=_table_fallback(labels, req_values, "обр."))
+
+    # 3. Прежний график активности
     cap1 = (f"📈 <b>Активность за 7 дней</b>\n"
             f"Жуков: <b>{total_bugs}</b> · Новых игроков: <b>{total_new}</b> · "
             f"Стартов: <b>{total_starts}</b>")
@@ -4983,6 +5305,7 @@ async def ex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                    "Нажатия /bugs за 7 дней"),
                      cap1, fallback_text=_table_fallback(labels, bugs, "/bugs"))
 
+    # 4. Прежний график прироста игроков
     cap2 = (f"📊 <b>Прирост игроков за 7 дней</b>\nВсего новых: <b>{total_new}</b>")
     await send_chart(context, update.effective_chat.id,
                      _chart_config("bar", labels,
@@ -4995,39 +5318,164 @@ async def exall_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     await log_admin_cmd(update, "exall")
-    df = daily_table(None)
-    if df.empty:
-        await reply_analytics(update, "📭 Данных пока нет.")
-        return
-    monthly = len(df) > 45
-    if monthly:
-        df = monthly_table(df)
-        labels = df["date"].tolist()
-    else:
-        labels = _short_labels(df)
-    bugs = df["bugs_total"].tolist()
-    new_users = df["new_users"].tolist()
+    try:
+        try:
+            await ensure_audience_snapshot(context.application, allow_before_noon=True)
+        except Exception:
+            logger.exception("exall: не удалось собрать срез аудитории")
 
-    cap1 = (f"📈 <b>Активность за всё время</b>\n"
-            f"Жуков всего: <b>{sum(int(x) for x in bugs)}</b>")
-    await send_chart(context, update.effective_chat.id,
-                     _chart_config("bar" if monthly else "line", labels,
-                                   [_bar_dataset("Нажатий /bugs", bugs, "#36a64f")],
-                                   "Нажатия /bugs за всё время"),
-                     cap1, fallback_text=_table_fallback(labels, bugs, "/bugs"))
+        df = daily_table(None)
+        aud_all = audience_table(None)
+        req_all = requests_table(None)
+        if df.empty and aud_all.empty and req_all.empty:
+            await reply_analytics(update, "📭 Данных пока нет.")
+            return
 
-    cap2 = (f"📊 <b>Прирост игроков за всё время</b>\n"
-            f"Всего новых: <b>{sum(int(x) for x in new_users)}</b>")
-    await send_chart(context, update.effective_chat.id,
-                     _chart_config("bar", labels,
-                                   [_bar_dataset("Новые игроки", new_users, "#007bff")],
-                                   "Прирост игроков за всё время"),
-                     cap2, fallback_text=_table_fallback(labels, new_users, "новых"))
+        monthly = False
+        if not df.empty:
+            monthly = len(df) > 45
+            if monthly:
+                plot_df = monthly_table(df)
+                labels = plot_df["date"].astype(str).tolist()
+                bugs = plot_df["bugs"].astype(int).tolist()
+                new_users = plot_df["new_users"].astype(int).tolist()
+                req_values = _requests_for_months(req_all, labels)
+            else:
+                labels = _short_labels(df)
+                bugs = df["bugs_total"].astype(int).tolist()
+                new_users = df["new_users"].astype(int).tolist()
+                req_values = _requests_for_dates(req_all, df["date"].astype(str).tolist())
+        else:
+            labels = []
+            bugs = []
+            new_users = []
+            req_values = []
+
+        # 1. Новый график: рост суммарной аудитории за всё время
+        if not aud_all.empty:
+            if len(aud_all) > 45:
+                tmp = aud_all.copy()
+                tmp["month"] = tmp["date"].astype(str).str.slice(0, 7)
+                aud_plot = tmp.groupby("month", as_index=False)[
+                    ["total_members", "groups_count", "total_users"]].last()
+                aud_labels = aud_plot["month"].astype(str).tolist()
+            else:
+                aud_plot = aud_all
+                aud_labels = _short_labels(aud_plot)
+            aud_values = aud_plot["total_members"].astype(int).tolist()
+            cap_aud = (
+                "📊 <b>Рост суммарной аудитории по группам за всё время</b>\n"
+                f"Сейчас в группах: <b>{aud_values[-1] if aud_values else 0}</b> · "
+                f"Групп: <b>{int(aud_plot['groups_count'].iloc[-1]) if 'groups_count' in aud_plot and not aud_plot.empty else 0}</b>\n"
+                "<i>Срез собирается каждый день в 12:00 по Екатеринбургу.</i>"
+            )
+            await send_chart(context, update.effective_chat.id,
+                             _chart_config("line", aud_labels,
+                                           [_line_dataset("Суммарная аудитория", aud_values, "#673ab7")],
+                                           "Рост аудитории за всё время"),
+                             cap_aud, fallback_text=_table_fallback(aud_labels, aud_values, "чел."))
+
+        # 2. Новый график: обращения к боту за всё время
+        if req_values:
+            cap_req = (
+                "🔁 <b>Обращения к боту за всё время</b>\n"
+                f"Всего нажатий команд, кнопок и сообщений: <b>{sum(int(x) for x in req_values)}</b>"
+            )
+            await send_chart(context, update.effective_chat.id,
+                             _chart_config("bar" if monthly else "line", labels,
+                                           [_bar_dataset("Обращения", req_values, "#ff5722")],
+                                           "Обращения к боту за всё время"),
+                             cap_req, fallback_text=_table_fallback(labels, req_values, "обр."))
+
+        # 3. Прежний график активности
+        if labels:
+            cap1 = (f"📈 <b>Активность за всё время</b>\n"
+                    f"Жуков всего: <b>{sum(int(x) for x in bugs)}</b>")
+            await send_chart(context, update.effective_chat.id,
+                             _chart_config("bar" if monthly else "line", labels,
+                                           [_bar_dataset("Нажатий /bugs", bugs, "#36a64f")],
+                                           "Нажатия /bugs за всё время"),
+                             cap1, fallback_text=_table_fallback(labels, bugs, "/bugs"))
+
+            # 4. Прежний график прироста игроков
+            cap2 = (f"📊 <b>Прирост игроков за всё время</b>\n"
+                    f"Всего новых: <b>{sum(int(x) for x in new_users)}</b>")
+            await send_chart(context, update.effective_chat.id,
+                             _chart_config("bar", labels,
+                                           [_bar_dataset("Новые игроки", new_users, "#007bff")],
+                                           "Прирост игроков за всё время"),
+                             cap2, fallback_text=_table_fallback(labels, new_users, "новых"))
+    except Exception as e:
+        logger.exception("exall error")
+        await reply_analytics(update, f"❌ Не удалось построить графики: {esc(e)}")
 
 
 def _table_fallback(labels, values, what):
     lines = [f"• {lab}: {int(v)} {what}" for lab, v in zip(labels, values)]
     return "\n".join(lines[-15:]) if lines else "Нет данных."
+
+
+async def ads_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Публичная сводка для рекламодателей: аудитория, группы, пик активности."""
+    status = await update.message.reply_text("⏳ Собираю свежие данные для рекламодателей...")
+    try:
+        live = await collect_live_audience(context.application)
+        now_ekb = _now_ekb()
+        aud = load_audience()
+        today = now_ekb.strftime("%Y-%m-%d")
+        today_row = None
+        if not aud.empty:
+            m = aud.index[aud["date"].astype(str) == today]
+            if len(m) > 0:
+                today_row = aud.iloc[m[0]].to_dict()
+        should_store = today_row is None
+        if today_row is not None and now_ekb.hour >= 12:
+            created = parse_dt(today_row.get("created_at"))
+            if created is None or created.hour < 12:
+                should_store = True
+        if should_store:
+            upsert_audience_row(live)
+    except Exception as e:
+        logger.exception("ads live error")
+        await status.edit_text(f"❌ Не удалось собрать данные: {esc(e)}")
+        return
+
+    all_hours = hourly_counts(None)
+    week = hourly_counts(7)
+    labels = [f"{h:02d}:00" for h in range(24)]
+    total_events = sum(all_hours)
+    peak = max(range(24), key=lambda h: all_hours[h]) if total_events else 0
+    week_total = sum(week)
+    peak_week = max(range(24), key=lambda h: week[h]) if week_total else 0
+
+    text = (
+        "📣 <b>СТАТИСТИКА ДЛЯ РЕКЛАМОДАТЕЛЕЙ</b>\n\n"
+        f"👥 Людей в группах сейчас: <b>{live['total_members']}</b>\n"
+        f"🏟 Всего групп с ботом: <b>{live['groups_count']}</b>\n\n"
+        f"🕒 Пиковый час активности: <b>{peak:02d}:00–{peak:02d}:59</b> "
+        "по Екатеринбургу\n"
+        f"📅 Пиковый час за 7 дней: <b>{peak_week:02d}:00–{peak_week:02d}:59</b>\n\n"
+        "<i>На графике — активность по часам относительно Екатеринбурга (UTC+5).</i>"
+    )
+    await status.edit_text(balance_html(text), parse_mode=ParseMode.HTML,
+                           disable_web_page_preview=True)
+
+    datasets = []
+    if week_total:
+        datasets.append(_bar_dataset("7 дней", week, "#ff9800"))
+    if total_events:
+        datasets.append(_bar_dataset("Всё время", all_hours, "#9c27b0"))
+    if not datasets:
+        datasets.append(_bar_dataset("Активность", all_hours, "#ff9800"))
+    await send_chart(
+        context, update.effective_chat.id,
+        _chart_config("bar", labels, datasets,
+                      "Когда пользователи чаще всего играют (Екатеринбург)"),
+        "🕒 <b>Активность по часам</b>\n"
+        f"Пик: <b>{peak:02d}:00–{peak:02d}:59</b> (Екатеринбург, UTC+5)",
+        fallback_text=_table_fallback(labels, all_hours, "соб."),
+        with_footer=False,
+    )
 
 
 async def hours_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5050,7 +5498,7 @@ async def hours_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Пиковый час (7 дней): <b>{best_week:02d}:00–{best_week:02d}:59</b>\n"
         f"• Самый тихий час: <b>{quiet:02d}:00</b>\n\n"
         "<i>Учитываются /start, /bugs, /spin и активации промокодов. "
-        "Время — по часовому поясу сервера.</i>"
+        "Время — по Екатеринбургу (UTC+5).</i>"
     )
     await reply_analytics(update, text)
     await send_chart(context, update.effective_chat.id,
@@ -5551,9 +5999,10 @@ async def _process_pending_broadcasts(app):
 
 
 async def promo_worker(app):
-    """Фоновый воркер рассылок. Не требует APScheduler."""
+    """Фоновый воркер рассылок и ежедневных срезов. Не требует APScheduler."""
     await asyncio.sleep(2)
     last_auction_check = 0.0
+    last_audience_check = 0.0
     while True:
         try:
             await _process_pending_broadcasts(app)
@@ -5563,6 +6012,12 @@ async def promo_worker(app):
                 except Exception:
                     logger.exception("expire_old_auctions error")
                 last_auction_check = time.monotonic()
+            if time.monotonic() - last_audience_check >= 300:
+                try:
+                    await ensure_audience_snapshot(app)
+                except Exception:
+                    logger.exception("ensure_audience_snapshot error")
+                last_audience_check = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -6134,6 +6589,7 @@ async def delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _write_csv(pd.DataFrame(columns=AUCTIONS_COLUMNS), AUCTIONS_FILE)
         _write_csv(pd.DataFrame(columns=OFFERS_COLUMNS), OFFERS_FILE)
         _write_csv(pd.DataFrame(columns=BATTLES_COLUMNS), BATTLES_FILE)
+        _write_csv(pd.DataFrame(columns=AUDIENCE_COLUMNS), AUDIENCE_FILE)
         await query.edit_message_text(
             "✅ <b>Все базы данных очищены!</b>\n"
             "<i>Реестр групп сохранён.</i>",
@@ -6200,6 +6656,7 @@ async def do_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (AUCTIONS_FILE, "auctions.csv"),
         (OFFERS_FILE, "auction_offers.csv"),
         (BATTLES_FILE, "battles.csv"),
+        (AUDIENCE_FILE, "audience.csv"),
         (BUGS_LIST_FILE, "bugs_list.json"),
         (MAPPING_FILE, "mapping.json"),
     ]
@@ -6273,6 +6730,7 @@ async def post_init(application):
         BotCommand("reset", f"⏱ Сбросить кулдаун за {COOLDOWN_RESET_COST} 🌰"),
         BotCommand("cancel", "❌ Отменить действие"),
         BotCommand("top", "🏆 Топ игроков"),
+        BotCommand("ads", "📣 Статистика для рекламодателей"),
         BotCommand("help", "📜 Помощь"),
     ]
     admin_commands = [
@@ -6314,12 +6772,15 @@ def main():
     if not BOT_TOKEN:
         print("❌ Не задан BOT_TOKEN (переменная окружения).")
         return
-    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.5...\n" + "=" * 40)
+    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.6...\n" + "=" * 40)
     init_csv_files()
     if not get_bug_list():
         download_and_extract_bugs()
 
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
+
+    # централизованный счётчик всех обращений к боту (команды, кнопки, личные сообщения)
+    app.add_handler(TypeHandler(Update, count_bot_interaction), group=-1)
 
     # игроки
     app.add_handler(CommandHandler("start", start))
@@ -6335,6 +6796,7 @@ def main():
     app.add_handler(CommandHandler(["reset", "sbros"], reset_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("top", top_command))
+    app.add_handler(CommandHandler("ads", ads_command))
     app.add_handler(CommandHandler("help", help_command))
 
     # админ
